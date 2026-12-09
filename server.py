@@ -108,6 +108,7 @@ def health():
 # ---------- Проверка: пропал ли сигнал ----------
 def watchdog():
     global power_on, off_since
+    last_keepalive = 0
     while True:
         time.sleep(5)
         with lock:
@@ -115,6 +116,13 @@ def watchdog():
                 power_on = False
                 off_since = last_seen
                 broadcast("🔌 Света нет! (или пропал интернет, уточню, когда сигнал вернётся)")
+        # раз в сутки трогаем Redis, чтобы база не считалась неактивной
+        if time.time() - last_keepalive > 86400:
+            try:
+                redis("PING")
+                last_keepalive = time.time()
+            except Exception as e:
+                print("Redis keepalive error:", e)
 
 threading.Thread(target=watchdog, daemon=True).start()
 
