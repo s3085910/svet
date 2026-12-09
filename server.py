@@ -86,17 +86,27 @@ def ping():
         now = time.time()
         if power_on is False:
             off_sec = now - off_since
-            t_from, t_to = fmt_time(off_since), fmt_time(now)
             if up is not None and up + 5 >= off_sec:
-                # ESP не перезагружалась: свет был, пропадал интернет
+                # ESP не перезагружалась: свет был, пропадал только интернет
                 broadcast(
                     f"⚠️ Свет был, пропадал интернет на {fmt_dur(off_sec)} "
-                    f"(с {t_from} до {t_to}).\n"
+                    f"(с {fmt_time(off_since)} до {fmt_time(now)}).\n"
                     f"Сообщение «Света нет» было ложной тревогой.")
+            elif up is not None:
+                # ESP перезагрузилась: свет вернулся в момент (now - up)
+                power_back = now - up
+                dark_sec = max(power_back - off_since, 0)
+                text = (f"💡 Свет есть!\n"
+                        f"Свет пропал в {fmt_time(off_since)}, дали в {fmt_time(power_back)} "
+                        f"(не было {fmt_dur(dark_sec)}).")
+                if up >= 60:
+                    text += (f"\nИнтернет появился в {fmt_time(now)} "
+                             f"(через {fmt_dur(up)} после света).")
+                broadcast(text)
             else:
                 broadcast(
                     f"💡 Свет есть! Не было {fmt_dur(off_sec)} "
-                    f"(с {t_from} до {t_to}).")
+                    f"(с {fmt_time(off_since)} до {fmt_time(now)}).")
         last_seen = now
         power_on = True
     return "ok"
