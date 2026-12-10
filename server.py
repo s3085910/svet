@@ -1,20 +1,20 @@
-import os, time, threading, traceback, requests
+import os, json, time, threading, traceback, requests
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from flask import Flask, request
 
 BOT_TOKEN     = os.environ["BOT_TOKEN"]
 SECRET        = os.environ["SECRET"]
-UPSTASH_URL   = os.environ["UPSTASH_URL"]
+UPSTASH_URL   = os.environ["UPSTASH_URL"].rstrip("/")
 UPSTASH_TOKEN = os.environ["UPSTASH_TOKEN"]
-TIMEOUT = 60  # секунд без сигнала = проблема
+TIMEOUT = 60            # секунд без пинга = света нет
+SAVE_EVERY = 60         # как часто сохранять last_seen в Upstash
 TZ = ZoneInfo("Europe/Kyiv")
 
 app = Flask(__name__)
 lock = threading.RLock()
-last_seen = 0
-power_on = None      # None = ещё не знаем
-off_since = None
+state = {"power_on": None, "last_seen": 0.0, "off_since": None}
+last_saved = 0.0
 
 # ---------- Вспомогательное ----------
 def fmt_dur(sec):
@@ -30,15 +30,35 @@ def fmt_dur(sec):
 def fmt_time(ts):
     return datetime.fromtimestamp(ts, TZ).strftime("%H:%M")
 
-# ---------- Redis (Upstash REST) ----------
+# ---------- Upstash Redis ----------
 def redis(*cmd):
-    r = requests.post(UPSTASH_URL,
-        headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
-        json=list(cmd), timeout=10)
-    data = r.json()
-    if "error" in data:
-        print("UPSTASH ERROR:", data["error"], flush=True)
-    return data.get("result")
+    """Возвращает result или None при ошибке (ошибка пишется в Logs)."""
+    try:
+        r = requests.post(UPSTASH_URL,
+            headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
+            json=list(cmd), timeout=10)
+        data = r.json()
+        if "error" in data:
+            print("UPSTASH ERROR:", data["error"], flush=True)
+            return None
+        return data.get("result")
+    except Exception as e:
+        print("UPSTASH EXCEPTION:", e, flush=True)
+        return None
+
+def save_state():
+    global last_saved
+    redis("SET", "state", json.dumps(state))
+    last_saved = time.time()
+
+def load_state():
+    raw = redis("GET", "state")
+    if raw:
+        try:
+            state.update(json.loads(raw))
+            print("STATE LOADED:", state, flush=True)
+        except Exception as e:
+            print("STATE PARSE ERROR:", e, flush=True)
 
 # ---------- Telegram ----------
 def tg_send(chat_id, text):
@@ -54,34 +74,34 @@ def tg_send(chat_id, text):
         print("TG error:", e, flush=True)
 
 def broadcast(text):
-    try:
-        subs = redis("SMEMBERS", "subs") or []
-    except Exception as e:
-        print("Redis error:", e, flush=True)
-        subs = []
-    print(f"BROADCAST to {len(subs)} subs: {text[:40]}", flush=True)
+    subs = redis("SMEMBERS", "subs") or []
+    print(f"BROADCAST to {len(subs)} subs: {text[:50]!r}", flush=True)
     for cid in subs:
         tg_send(cid, text)
 
-# ---------- Проверка таймаута (вызывается из потока и по запросам) ----------
+# ---------- Логика света ----------
+def _check_timeout_locked():
+    """Вызывать под lock. Возвращает текст сообщения или None."""
+    if state["power_on"] and time.time() - state["last_seen"] > TIMEOUT:
+        state["power_on"] = False
+        state["off_since"] = state["last_seen"]
+        save_state()
+        print("TIMEOUT: света нет", flush=True)
+        return "🔌 Света нет! (или пропал интернет, уточню, когда сигнал вернётся)"
+    return None
+
 def check_timeout():
-    global power_on, off_since
     with lock:
-        if power_on and time.time() - last_seen > TIMEOUT:
-            power_on = False
-            off_since = last_seen
-            print("TIMEOUT: света нет", flush=True)
-            broadcast("🔌 Света нет! (или пропал интернет, уточню, когда сигнал вернётся)")
+        msg = _check_timeout_locked()
+    if msg:
+        broadcast(msg)
 
 def status_text():
     check_timeout()
-    if power_on:
-        return "есть"
-    if power_on is False:
-        return "нет"
-    return "неизвестно"
+    p = state["power_on"]
+    return "есть" if p else ("нет" if p is False else "неизвестно")
 
-# ---------- Приём сообщений от Telegram ----------
+# ---------- Telegram webhook ----------
 @app.route(f"/tg/{SECRET}", methods=["POST"])
 def tg_webhook():
     msg = (request.get_json(silent=True) or {}).get("message")
@@ -91,8 +111,12 @@ def tg_webhook():
     text = (msg.get("text") or "").strip()
 
     if text.startswith("/start"):
-        redis("SADD", "subs", str(chat_id))
-        tg_send(chat_id, f"✅ Вы подписаны на уведомления о свете.\nСейчас свет: {status_text()}.\n/status — проверить свет\n/stop — отписаться.")
+        res = redis("SADD", "subs", str(chat_id))
+        if res is None:
+            tg_send(chat_id, "⚠️ Не удалось сохранить подписку (ошибка базы). Попробуйте позже.")
+        else:
+            tg_send(chat_id, f"✅ Вы подписаны на уведомления о свете.\n"
+                             f"Сейчас свет: {status_text()}.\n/stop — отписаться.")
     elif text.startswith("/status"):
         tg_send(chat_id, f"Сейчас свет: {status_text()}.")
     elif text.startswith("/stop"):
@@ -103,56 +127,72 @@ def tg_webhook():
 # ---------- Пинги от ESP ----------
 @app.route("/ping")
 def ping():
-    global last_seen, power_on, off_since
     if request.args.get("key") != SECRET:
         return "forbidden", 403
-    up = request.args.get("up", type=int)   # сколько секунд ESP работает без перезагрузки
+    up = request.args.get("up", type=int)   # секунд с включения ESP
+    msgs = []
     with lock:
-        check_timeout()    # если пауза была долгой, сначала фиксируем отключение
         now = time.time()
-        if power_on is False:
+        m = _check_timeout_locked()
+        if m:
+            msgs.append(m)
+        was_off = state["power_on"] is False
+        if was_off:
+            off_since = state["off_since"]
             off_sec = now - off_since
             if up is not None and up + 5 >= off_sec:
-                broadcast(
+                msgs.append(
                     f"⚠️ Свет был, пропадал интернет на {fmt_dur(off_sec)} "
                     f"(с {fmt_time(off_since)} до {fmt_time(now)}).\n"
                     f"Сообщение «Света нет» было ложной тревогой.")
             elif up is not None:
                 power_back = now - up
                 dark_sec = max(power_back - off_since, 0)
-                text = (f"💡 Свет есть!\n"
-                        f"Свет пропал в {fmt_time(off_since)}, дали в {fmt_time(power_back)} "
-                        f"(не было {fmt_dur(dark_sec)}).")
+                t = (f"💡 Свет есть!\n"
+                     f"Свет пропал в {fmt_time(off_since)}, дали в {fmt_time(power_back)} "
+                     f"(не было {fmt_dur(dark_sec)}).")
                 if up >= 60:
-                    text += (f"\nИнтернет появился в {fmt_time(now)} "
-                             f"(через {fmt_dur(up)} после света).")
-                broadcast(text)
+                    t += (f"\nИнтернет появился в {fmt_time(now)} "
+                          f"(через {fmt_dur(up)} после света).")
+                msgs.append(t)
             else:
-                broadcast(
+                msgs.append(
                     f"💡 Свет есть! Не было {fmt_dur(off_sec)} "
                     f"(с {fmt_time(off_since)} до {fmt_time(now)}).")
-        last_seen = now
-        power_on = True
+        changed = state["power_on"] is not True
+        state["last_seen"] = now
+        state["power_on"] = True
+        if changed or now - last_saved > SAVE_EVERY:
+            save_state()
+    for m in msgs:
+        broadcast(m)
     return "ok"
 
+# ---------- Служебные адреса ----------
 @app.route("/health")
 def health():
+    check_timeout()          # UptimeRobot тоже проверяет отключение
     return "ok"
 
-# Диагностика: откройте в браузере /status?key=ВАШ_SECRET
+@app.route("/check")
+def check():
+    if request.args.get("key") != SECRET:
+        return "forbidden", 403
+    check_timeout()
+    return "ok"
+
 @app.route("/status")
 def status():
     if request.args.get("key") != SECRET:
         return "forbidden", 403
     st = status_text()
-    ago = int(time.time() - last_seen) if last_seen else -1
+    ago = int(time.time() - state["last_seen"]) if state["last_seen"] else -1
     return (f"power: {st}\nlast ping: {ago} sec ago\n"
             f"watchdog alive: {wd_thread.is_alive()}", 200,
             {"Content-Type": "text/plain; charset=utf-8"})
 
 # ---------- Фоновая проверка ----------
 def watchdog():
-    last_keepalive = 0
     last_beat = 0
     while True:
         try:
@@ -160,14 +200,15 @@ def watchdog():
             check_timeout()
             if time.time() - last_beat > 300:
                 last_beat = time.time()
-                print("watchdog alive, power_on =", power_on, flush=True)
-            # раз в сутки трогаем Redis, чтобы база не считалась неактивной
-            if time.time() - last_keepalive > 86400:
-                redis("PING")
-                last_keepalive = time.time()
+                print("watchdog alive, power_on =", state["power_on"], flush=True)
         except Exception:
             print("WATCHDOG ERROR:", traceback.format_exc(), flush=True)
             time.sleep(5)
+
+try:
+    load_state()
+except Exception:
+    print("LOAD ERROR:", traceback.format_exc(), flush=True)
 
 wd_thread = threading.Thread(target=watchdog, daemon=True)
 wd_thread.start()
