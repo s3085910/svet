@@ -1,4 +1,4 @@
-import os, time, threading, requests
+import os, time, threading, traceback, requests
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from flask import Flask, request
@@ -11,7 +11,7 @@ TIMEOUT = 60  # секунд без сигнала = проблема
 TZ = ZoneInfo("Europe/Kyiv")
 
 app = Flask(__name__)
-lock = threading.Lock()
+lock = threading.RLock()
 last_seen = 0
 power_on = None      # None = ещё не знаем
 off_since = None
@@ -35,7 +35,10 @@ def redis(*cmd):
     r = requests.post(UPSTASH_URL,
         headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
         json=list(cmd), timeout=10)
-    return r.json().get("result")
+    data = r.json()
+    if "error" in data:
+        print("UPSTASH ERROR:", data["error"], flush=True)
+    return data.get("result")
 
 # ---------- Telegram ----------
 def tg_send(chat_id, text):
@@ -45,17 +48,38 @@ def tg_send(chat_id, text):
             json={"chat_id": chat_id, "text": text}, timeout=10)
         if r.status_code == 403:          # пользователь заблокировал бота
             redis("SREM", "subs", str(chat_id))
+        elif r.status_code != 200:
+            print("TG status", r.status_code, r.text, flush=True)
     except Exception as e:
-        print("TG error:", e)
+        print("TG error:", e, flush=True)
 
 def broadcast(text):
     try:
         subs = redis("SMEMBERS", "subs") or []
     except Exception as e:
-        print("Redis error:", e)
+        print("Redis error:", e, flush=True)
         subs = []
+    print(f"BROADCAST to {len(subs)} subs: {text[:40]}", flush=True)
     for cid in subs:
         tg_send(cid, text)
+
+# ---------- Проверка таймаута (вызывается из потока и по запросам) ----------
+def check_timeout():
+    global power_on, off_since
+    with lock:
+        if power_on and time.time() - last_seen > TIMEOUT:
+            power_on = False
+            off_since = last_seen
+            print("TIMEOUT: света нет", flush=True)
+            broadcast("🔌 Света нет! (или пропал интернет, уточню, когда сигнал вернётся)")
+
+def status_text():
+    check_timeout()
+    if power_on:
+        return "есть"
+    if power_on is False:
+        return "нет"
+    return "неизвестно"
 
 # ---------- Приём сообщений от Telegram ----------
 @app.route(f"/tg/{SECRET}", methods=["POST"])
@@ -68,8 +92,9 @@ def tg_webhook():
 
     if text.startswith("/start"):
         redis("SADD", "subs", str(chat_id))
-        status = "есть" if power_on else ("нет" if power_on is False else "неизвестно")
-        tg_send(chat_id, f"✅ Вы подписаны на уведомления о свете.\nСейчас свет: {status}.\n/stop — отписаться.")
+        tg_send(chat_id, f"✅ Вы подписаны на уведомления о свете.\nСейчас свет: {status_text()}.\n/status — проверить свет\n/stop — отписаться.")
+    elif text.startswith("/status"):
+        tg_send(chat_id, f"Сейчас свет: {status_text()}.")
     elif text.startswith("/stop"):
         redis("SREM", "subs", str(chat_id))
         tg_send(chat_id, "Вы отписались. Чтобы вернуться, нажмите /start.")
@@ -83,17 +108,16 @@ def ping():
         return "forbidden", 403
     up = request.args.get("up", type=int)   # сколько секунд ESP работает без перезагрузки
     with lock:
+        check_timeout()    # если пауза была долгой, сначала фиксируем отключение
         now = time.time()
         if power_on is False:
             off_sec = now - off_since
             if up is not None and up + 5 >= off_sec:
-                # ESP не перезагружалась: свет был, пропадал только интернет
                 broadcast(
                     f"⚠️ Свет был, пропадал интернет на {fmt_dur(off_sec)} "
                     f"(с {fmt_time(off_since)} до {fmt_time(now)}).\n"
                     f"Сообщение «Света нет» было ложной тревогой.")
             elif up is not None:
-                # ESP перезагрузилась: свет вернулся в момент (now - up)
                 power_back = now - up
                 dark_sec = max(power_back - off_since, 0)
                 text = (f"💡 Свет есть!\n"
@@ -115,26 +139,38 @@ def ping():
 def health():
     return "ok"
 
-# ---------- Проверка: пропал ли сигнал ----------
+# Диагностика: откройте в браузере /status?key=ВАШ_SECRET
+@app.route("/status")
+def status():
+    if request.args.get("key") != SECRET:
+        return "forbidden", 403
+    st = status_text()
+    ago = int(time.time() - last_seen) if last_seen else -1
+    return (f"power: {st}\nlast ping: {ago} sec ago\n"
+            f"watchdog alive: {wd_thread.is_alive()}", 200,
+            {"Content-Type": "text/plain; charset=utf-8"})
+
+# ---------- Фоновая проверка ----------
 def watchdog():
-    global power_on, off_since
     last_keepalive = 0
+    last_beat = 0
     while True:
-        time.sleep(5)
-        with lock:
-            if power_on and time.time() - last_seen > TIMEOUT:
-                power_on = False
-                off_since = last_seen
-                broadcast("🔌 Света нет! (или пропал интернет, уточню, когда сигнал вернётся)")
-        # раз в сутки трогаем Redis, чтобы база не считалась неактивной
-        if time.time() - last_keepalive > 86400:
-            try:
+        try:
+            time.sleep(5)
+            check_timeout()
+            if time.time() - last_beat > 300:
+                last_beat = time.time()
+                print("watchdog alive, power_on =", power_on, flush=True)
+            # раз в сутки трогаем Redis, чтобы база не считалась неактивной
+            if time.time() - last_keepalive > 86400:
                 redis("PING")
                 last_keepalive = time.time()
-            except Exception as e:
-                print("Redis keepalive error:", e)
+        except Exception:
+            print("WATCHDOG ERROR:", traceback.format_exc(), flush=True)
+            time.sleep(5)
 
-threading.Thread(target=watchdog, daemon=True).start()
+wd_thread = threading.Thread(target=watchdog, daemon=True)
+wd_thread.start()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))
